@@ -1,364 +1,304 @@
+"""
+train_disease_model.py
+Trains a crop disease classification model on the PlantVillage dataset
+using transfer learning with MobileNetV2 (PyTorch).
+"""
+
 import copy
 import json
-import random
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn as nn
-from PIL import Image, ImageFile
+import torch.optim as optim
+from PIL import Image
+from sklearn.metrics import classification_report
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import classification_report, confusion_matrix, accuracy_score
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import DataLoader, Dataset
 from torchvision import models, transforms
-import matplotlib.pyplot as plt
 
-# ---------------- CONFIGURATION ----------------
-BASE_DIR = Path(__file__).resolve().parent
-DATASET_DIR = Path(r"E:\krushisarathi\PlantVillage")  # CHANGE if your dataset is elsewhere
-MODEL_DIR = BASE_DIR / "models"
-REPORT_DIR = BASE_DIR / "reports"
+# Force line-buffered output (safe if the stream doesn't support reconfigure)
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(line_buffering=True)
 
-IMG_SIZE = 224
-BATCH_SIZE = 16          # reduce to 8 if you get out-of-memory errors
-EPOCHS = 15
-PATIENCE = 4
-HEAD_LR = 1e-3
-BACKBONE_LR = 1e-4
-VAL_SIZE = 0.15
-TEST_SIZE = 0.15
+# ─── Configuration ─────────────────────────────────────────────
+DATASET_DIR = Path(r"E:\krushisarathi\PlantVillage")
+MODEL_DIR = Path(r"E:\krushisarathi\models")
+IMG_SIZE = 224          # MobileNetV2 expects 224x224
+BATCH_SIZE = 32
+NUM_EPOCHS = 10
+LR_HEAD = 1e-3          # new classifier head
+LR_BACKBONE = 1e-4      # pretrained layers being fine-tuned (lower LR)
+FREEZE_UP_TO = 14       # model.features[:14] stay frozen
+VAL_SPLIT = 0.2
 SEED = 42
-NUM_WORKERS = 0          # safe default for Windows
+NUM_WORKERS = 0        # set to 0 if you hit multiprocessing problems on Windows
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-MEAN = [0.485, 0.456, 0.406]
-STD = [0.229, 0.224, 0.225]
-ImageFile.LOAD_TRUNCATED_IMAGES = True
+
+IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+MEAN, STD = [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]
+
+# ─── Data Transforms ──────────────────────────────────────────
+train_transforms = transforms.Compose([
+    transforms.Resize((IMG_SIZE, IMG_SIZE)),
+    transforms.RandomHorizontalFlip(),
+    transforms.RandomRotation(15),
+    transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2),
+    transforms.ToTensor(),
+    transforms.Normalize(MEAN, STD),
+])
+
+val_transforms = transforms.Compose([
+    transforms.Resize((IMG_SIZE, IMG_SIZE)),
+    transforms.ToTensor(),
+    transforms.Normalize(MEAN, STD),
+])
 
 
-def seed_everything(seed=SEED):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+# ─── Dataset helpers (module level so DataLoader workers can pickle them) ───
+def is_image(p: Path) -> bool:
+    return p.is_file() and p.suffix.lower() in IMG_EXTS
 
 
-def list_samples(dataset_dir):
-    if not dataset_dir.exists():
-        raise FileNotFoundError(f"Dataset folder not found: {dataset_dir}")
+def find_class_dirs(root: Path):
+    """Return class folders (those that directly contain images).
+    Skips a nested 'PlantVillage' folder; falls back into it only if the
+    top level has no class folders."""
+    dirs = [d for d in sorted(root.iterdir())
+            if d.is_dir() and d.name != "PlantVillage"
+            and any(is_image(f) for f in d.iterdir())]
+    nested = root / "PlantVillage"
+    if not dirs and nested.is_dir():
+        return find_class_dirs(nested)
+    return dirs
 
-    class_dirs = sorted(
-        p for p in dataset_dir.iterdir()
-        if p.is_dir() and any(
-            f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS
-            for f in p.iterdir()
-        )
-    )
 
-    # Support an extra nested PlantVillage folder
-    if not class_dirs and (dataset_dir / "PlantVillage").is_dir():
-        return list_samples(dataset_dir / "PlantVillage")
-
-    if len(class_dirs) < 2:
-        raise RuntimeError(
-            f"Expected class subfolders containing images inside {dataset_dir}. "
-            "Example: PlantVillage/Tomato___Early_blight/image.jpg"
-        )
-
-    class_names = [p.name for p in class_dirs]
-    class_to_idx = {name: idx for idx, name in enumerate(class_names)}
+def collect_samples(root: Path):
+    class_dirs = find_class_dirs(root)
+    if not class_dirs:
+        raise FileNotFoundError(f"No class folders with images found in {root}")
+    class_names = [d.name for d in class_dirs]
     samples = []
-
-    for class_dir in class_dirs:
-        for file in sorted(class_dir.iterdir()):
-            if file.is_file() and file.suffix.lower() in IMAGE_EXTENSIONS:
-                samples.append((str(file), class_to_idx[class_dir.name]))
-
+    for idx, d in enumerate(class_dirs):
+        for f in sorted(d.iterdir()):
+            if is_image(f):
+                samples.append((str(f), idx))
     return samples, class_names
 
 
-class LeafDataset(Dataset):
-    def __init__(self, samples, transform):
+class PlantDataset(Dataset):
+    def __init__(self, samples, transform=None):
         self.samples = samples
         self.transform = transform
 
     def __len__(self):
         return len(self.samples)
 
-    def __getitem__(self, index):
-        path, label = self.samples[index]
-        try:
-            with Image.open(path) as im:
-                image = im.convert("RGB")
-            return self.transform(image), label
-        except Exception as exc:
-            raise RuntimeError(f"Could not read image: {path}: {exc}") from exc
+    def __getitem__(self, idx):
+        path, label = self.samples[idx]
+        with Image.open(path) as img:
+            image = img.convert("RGB")
+        if self.transform:
+            image = self.transform(image)
+        return image, label
 
 
-train_transform = transforms.Compose([
-    transforms.Resize((IMG_SIZE, IMG_SIZE)),
-    transforms.RandomHorizontalFlip(p=0.5),
-    transforms.RandomVerticalFlip(p=0.15),
-    transforms.RandomRotation(20),
-    transforms.ColorJitter(brightness=0.20, contrast=0.20, saturation=0.15, hue=0.03),
-    transforms.ToTensor(),
-    transforms.Normalize(MEAN, STD),
-])
-
-eval_transform = transforms.Compose([
-    transforms.Resize((IMG_SIZE, IMG_SIZE)),
-    transforms.ToTensor(),
-    transforms.Normalize(MEAN, STD),
-])
+def set_train_mode(model):
+    """Train mode, but keep BatchNorm layers of the frozen part in eval mode
+    so their pretrained running statistics are not overwritten."""
+    model.train()
+    for m in model.features[:FREEZE_UP_TO].modules():
+        if isinstance(m, nn.BatchNorm2d):
+            m.eval()
 
 
-def build_model(num_classes, pretrained=True):
-    if pretrained:
-        weights = models.MobileNet_V2_Weights.IMAGENET1K_V2
-    else:
-        weights = None
-
-    model = models.mobilenet_v2(weights=weights)
-    # Freeze the feature extractor initially; train the classification head first.
-    for parameter in model.features.parameters():
-        parameter.requires_grad = False
-
-    model.classifier = nn.Sequential(
-        nn.Dropout(p=0.35),
-        nn.Linear(model.last_channel, num_classes)
-    )
-    return model
-
-
-def run_epoch(model, loader, criterion, optimizer=None):
-    training = optimizer is not None
-    model.train(training)
-    total_loss, total_correct, total_count = 0.0, 0, 0
-
-    if training:
-        # Keep the frozen backbone in inference mode (including BatchNorm).
-        model.features.eval()
-
-    for images, labels in loader:
-        images = images.to(DEVICE, non_blocking=True)
-        labels = labels.to(DEVICE, non_blocking=True)
-
-        if training:
-            optimizer.zero_grad(set_to_none=True)
-
-        with torch.set_grad_enabled(training):
-            logits = model(images)
-            loss = criterion(logits, labels)
-            if training:
-                loss.backward()
-                optimizer.step()
-
-        total_loss += loss.item() * labels.size(0)
-        total_correct += (logits.argmax(1) == labels).sum().item()
-        total_count += labels.size(0)
-
-    return total_loss / max(total_count, 1), total_correct / max(total_count, 1)
+def evaluate(model, loader, criterion, n_samples):
+    model.eval()
+    loss_sum, correct = 0.0, 0
+    with torch.no_grad():
+        for inputs, labels in loader:
+            inputs, labels = inputs.to(DEVICE), labels.to(DEVICE)
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
+            loss_sum += loss.item() * inputs.size(0)
+            correct += (outputs.argmax(1) == labels).sum().item()
+    return loss_sum / n_samples, correct / n_samples
 
 
 def main():
-    seed_everything()
+    print("=" * 60)
+    print("  PlantVillage Disease Detection - Deep Learning Training")
+    print(f"  Device: {DEVICE}")
+    print("=" * 60)
+
+    torch.manual_seed(SEED)
+    np.random.seed(SEED)
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
-    print(f"Device: {DEVICE}")
-    print(f"Dataset: {DATASET_DIR}")
-    samples, class_names = list_samples(DATASET_DIR)
-    labels = np.array([label for _, label in samples])
-    class_counts = np.bincount(labels, minlength=len(class_names))
+    # ─── Load Dataset ──────────────────────────────────────────
+    print("\n[1/5] Loading dataset...")
+    samples, class_names = collect_samples(DATASET_DIR)
+    num_classes = len(class_names)
+    labels_all = np.array([l for _, l in samples])
 
-    print(f"Images: {len(samples)} | Classes: {len(class_names)}")
-    for name, count in zip(class_names, class_counts):
-        print(f"  {name}: {count}")
+    print(f"  Total images: {len(samples)}")
+    print(f"  Classes ({num_classes}):")
+    counts = np.bincount(labels_all, minlength=num_classes)
+    for i, name in enumerate(class_names):
+        print(f"    {i:2d}. {name}: {counts[i]} images")
 
-    # 70% train, 15% validation, 15% held-out test, stratified by class.
-    train_val, test_samples = train_test_split(
-        samples, test_size=TEST_SIZE, random_state=SEED,
-        stratify=labels
+    # Stratified split so every class appears in both train and val
+    train_idx, val_idx = train_test_split(
+        np.arange(len(samples)),
+        test_size=VAL_SPLIT,
+        random_state=SEED,
+        stratify=labels_all,
     )
-    train_val_labels = np.array([label for _, label in train_val])
-    relative_val_size = VAL_SIZE / (1.0 - TEST_SIZE)
-    train_samples, val_samples = train_test_split(
-        train_val, test_size=relative_val_size, random_state=SEED,
-        stratify=train_val_labels
+    train_samples = [samples[i] for i in train_idx]
+    val_samples = [samples[i] for i in val_idx]
+
+    train_dataset = PlantDataset(train_samples, transform=train_transforms)
+    val_dataset = PlantDataset(val_samples, transform=val_transforms)
+
+    pin = DEVICE.type == "cuda"
+    loader_kwargs = dict(
+        batch_size=BATCH_SIZE,
+        num_workers=NUM_WORKERS,
+        pin_memory=pin,
+        persistent_workers=NUM_WORKERS > 0,
     )
+    train_loader = DataLoader(train_dataset, shuffle=True, **loader_kwargs)
+    val_loader = DataLoader(val_dataset, shuffle=False, **loader_kwargs)
 
-    train_ds = LeafDataset(train_samples, train_transform)
-    val_ds = LeafDataset(val_samples, eval_transform)
-    test_ds = LeafDataset(test_samples, eval_transform)
+    print(f"\n  Train: {len(train_dataset)}, Val: {len(val_dataset)}")
 
-    pin_memory = DEVICE.type == "cuda"
-    common = dict(batch_size=BATCH_SIZE, num_workers=NUM_WORKERS,
-                  pin_memory=pin_memory)
-    train_loader = DataLoader(train_ds, shuffle=True, **common)
-    val_loader = DataLoader(val_ds, shuffle=False, **common)
-    test_loader = DataLoader(test_ds, shuffle=False, **common)
+    # ─── Build Model ──────────────────────────────────────────
+    print("\n[2/5] Building MobileNetV2 model...")
+    model = models.mobilenet_v2(weights=models.MobileNet_V2_Weights.IMAGENET1K_V1)
 
-    # Inverse-frequency class weights help when class counts differ.
-    train_labels = np.array([label for _, label in train_samples])
-    train_counts = np.bincount(train_labels, minlength=len(class_names))
-    weights = len(train_labels) / (len(class_names) * np.maximum(train_counts, 1))
-    class_weights = torch.tensor(weights, dtype=torch.float32, device=DEVICE)
+    # Freeze early layers, fine-tune later layers
+    for param in model.features[:FREEZE_UP_TO].parameters():
+        param.requires_grad = False
 
-    model = build_model(len(class_names), pretrained=True).to(DEVICE)
-    criterion = nn.CrossEntropyLoss(weight=class_weights)
-
-    # Stage 1: train classifier head.
-    optimizer = torch.optim.AdamW(
-        model.classifier.parameters(), lr=HEAD_LR, weight_decay=1e-4
+    # Replace classifier head
+    model.classifier = nn.Sequential(
+        nn.Dropout(0.3),
+        nn.Linear(model.last_channel, num_classes),
     )
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.3, patience=2
-    )
+    model = model.to(DEVICE)
 
-    best_val_loss = float("inf")
-    best_weights = copy.deepcopy(model.state_dict())
-    epochs_without_improvement = 0
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in model.parameters())
+    print(f"  Trainable parameters: {trainable:,} / {total:,}")
 
-    print("\nStage 1: training classifier head")
-    for epoch in range(EPOCHS):
-        start = time.time()
-        train_loss, train_acc = run_epoch(model, train_loader, criterion, optimizer)
-        val_loss, val_acc = run_epoch(model, val_loader, criterion)
-        scheduler.step(val_loss)
+    # ─── Training ─────────────────────────────────────────────
+    print(f"\n[3/5] Training for {NUM_EPOCHS} epochs...")
 
-        print(
-            f"Epoch {epoch + 1}/{EPOCHS} | "
-            f"train loss {train_loss:.4f}, acc {train_acc:.4%} | "
-            f"val loss {val_loss:.4f}, acc {val_acc:.4%} | "
-            f"{time.time() - start:.1f}s"
-        )
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.Adam([
+        {"params": model.features[FREEZE_UP_TO:].parameters(), "lr": LR_BACKBONE},
+        {"params": model.classifier.parameters(), "lr": LR_HEAD},
+    ])
+    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=4, gamma=0.1)
 
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            best_weights = copy.deepcopy(model.state_dict())
-            epochs_without_improvement = 0
-        else:
-            epochs_without_improvement += 1
+    best_acc = 0.0
+    best_epoch = 0
+    best_model_weights = copy.deepcopy(model.state_dict())
 
-        if epochs_without_improvement >= PATIENCE:
-            print("Early stopping.")
-            break
+    for epoch in range(NUM_EPOCHS):
+        start_time = time.time()
 
-    model.load_state_dict(best_weights)
+        set_train_mode(model)
+        running_loss, running_corrects = 0.0, 0
 
-    # Stage 2: fine-tune the final MobileNetV2 feature blocks with a low LR.
-    print("\nStage 2: fine-tuning final MobileNetV2 blocks")
-    for parameter in model.features[-4:].parameters():
-        parameter.requires_grad = True
+        for batch_idx, (inputs, labels) in enumerate(train_loader):
+            inputs, labels = inputs.to(DEVICE), labels.to(DEVICE)
 
-    optimizer = torch.optim.AdamW([
-        {"params": model.features[-4:].parameters(), "lr": BACKBONE_LR},
-        {"params": model.classifier.parameters(), "lr": HEAD_LR * 0.1},
-    ], weight_decay=1e-4)
+            optimizer.zero_grad()
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
+            loss.backward()
+            optimizer.step()
 
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="min", factor=0.3, patience=2
-    )
+            running_loss += loss.item() * inputs.size(0)
+            running_corrects += (outputs.argmax(1) == labels).sum().item()
 
-    for epoch in range(EPOCHS):
-        start = time.time()
-        train_loss, train_acc = run_epoch(model, train_loader, criterion, optimizer)
-        val_loss, val_acc = run_epoch(model, val_loader, criterion)
-        scheduler.step(val_loss)
+            if (batch_idx + 1) % 50 == 0:
+                print(f"    Batch {batch_idx + 1}/{len(train_loader)}", end="\r")
 
-        print(
-            f"Fine-tune {epoch + 1}/{EPOCHS} | "
-            f"train loss {train_loss:.4f}, acc {train_acc:.4%} | "
-            f"val loss {val_loss:.4f}, acc {val_acc:.4%} | "
-            f"{time.time() - start:.1f}s"
-        )
+        train_loss = running_loss / len(train_dataset)
+        train_acc = running_corrects / len(train_dataset)
 
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            best_weights = copy.deepcopy(model.state_dict())
-            epochs_without_improvement = 0
-        else:
-            epochs_without_improvement += 1
+        val_loss, val_acc = evaluate(model, val_loader, criterion, len(val_dataset))
+        elapsed = time.time() - start_time
 
-        if epochs_without_improvement >= PATIENCE:
-            print("Fine-tuning early stopping.")
-            break
+        print(f"  Epoch {epoch + 1:2d}/{NUM_EPOCHS} | "
+              f"Train Loss: {train_loss:.4f} Acc: {train_acc:.4f} | "
+              f"Val Loss: {val_loss:.4f} Acc: {val_acc:.4f} | "
+              f"Time: {elapsed:.1f}s")
 
-    model.load_state_dict(best_weights)
+        if val_acc > best_acc:
+            best_acc = val_acc
+            best_epoch = epoch + 1
+            best_model_weights = copy.deepcopy(model.state_dict())
 
-    # Final evaluation on held-out test set.
+        scheduler.step()
+
+    print(f"\n{'=' * 60}")
+    print(f"  Best Validation Accuracy: {best_acc:.4f} ({best_acc * 100:.2f}%) at epoch {best_epoch}")
+    print(f"{'=' * 60}")
+
+    model.load_state_dict(best_model_weights)
+
+    # ─── Detailed Evaluation ──────────────────────────────────
+    print("\n[4/5] Detailed evaluation on validation set...")
     model.eval()
-    y_true, y_pred = [], []
-    with torch.no_grad():
-        for images, labels_batch in test_loader:
-            logits = model(images.to(DEVICE))
-            y_pred.extend(logits.argmax(1).cpu().numpy().tolist())
-            y_true.extend(labels_batch.numpy().tolist())
+    all_preds, all_labels = [], []
 
-    test_accuracy = accuracy_score(y_true, y_pred)
-    report = classification_report(
-        y_true, y_pred, labels=list(range(len(class_names))),
-        target_names=class_names, zero_division=0
-    )
-    print(f"\nHeld-out TEST accuracy: {test_accuracy:.4%}")
-    print(report)
+    with torch.no_grad(): 
+        for inputs, labels in val_loader:
+            outputs = model(inputs.to(DEVICE))
+            all_preds.extend(outputs.argmax(1).cpu().numpy())
+            all_labels.extend(labels.numpy())
 
-    report_path = REPORT_DIR / "disease_classification_report.txt"
-    report_path.write_text(
-        f"Test accuracy: {test_accuracy:.6f}\n\n{report}",
-        encoding="utf-8"
-    )
+    print(classification_report(
+        all_labels, all_preds,
+        labels=list(range(num_classes)),   # keeps report aligned with class_names
+        target_names=class_names,
+        zero_division=0,
+    ))
 
-    cm = confusion_matrix(y_true, y_pred, labels=list(range(len(class_names))))
-    fig_size = max(10, len(class_names) * 0.55)
-    plt.figure(figsize=(fig_size, fig_size))
-    plt.imshow(cm, interpolation="nearest")
-    plt.title("Plant Disease - Test Confusion Matrix")
-    plt.colorbar()
-    ticks = np.arange(len(class_names))
-    plt.xticks(ticks, class_names, rotation=90, fontsize=7)
-    plt.yticks(ticks, class_names, fontsize=7)
-    plt.xlabel("Predicted label")
-    plt.ylabel("True label")
-    plt.tight_layout()
-    plt.savefig(REPORT_DIR / "disease_confusion_matrix.png", dpi=180)
-    plt.close()
+    # ─── Save Model ───────────────────────────────────────────
+    print("[5/5] Saving model...")
 
-    checkpoint_path = MODEL_DIR / "disease_model_pytorch.pth"
+    model_path = MODEL_DIR / "disease_model_pytorch.pth"
+    meta_path = MODEL_DIR / "disease_model_meta.json"
+
     torch.save({
-        "model_state_dict": model.cpu().state_dict(),
+        "model_state_dict": model.state_dict(),
         "class_names": class_names,
-        "num_classes": len(class_names),
-        "img_size": IMG_SIZE,
-        "mean": MEAN,
-        "std": STD,
-        "architecture": "mobilenet_v2",
-        "test_accuracy": float(test_accuracy),
-    }, checkpoint_path)
+        "num_classes": num_classes,
+    }, model_path)
 
-    metadata = {
+    meta = {
         "class_names": class_names,
-        "num_classes": len(class_names),
-        "architecture": "mobilenet_v2",
+        "num_classes": num_classes,
+        "model_type": "mobilenetv2",
         "img_size": IMG_SIZE,
         "mean": MEAN,
         "std": STD,
-        "test_accuracy": round(float(test_accuracy), 6),
-        "dataset_images": len(samples),
-        "train_images": len(train_samples),
-        "validation_images": len(val_samples),
-        "test_images": len(test_samples),
+        "best_val_accuracy": round(best_acc, 4),
     }
-    (MODEL_DIR / "disease_model_meta.json").write_text(
-        json.dumps(metadata, indent=2), encoding="utf-8"
-    )
+    with open(meta_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, indent=2)
 
-    print(f"\nSaved model: {checkpoint_path}")
-    print(f"Saved report: {report_path}")
-    print(f"Saved confusion matrix: {REPORT_DIR / 'disease_confusion_matrix.png'}")
-    print("Training and test evaluation complete.")
+    print(f"\n  Model saved to: {model_path}")
+    print(f"  Metadata saved to: {meta_path}")
+    print("\nDone! You can now run the web app.")
 
 
 if __name__ == "__main__":
