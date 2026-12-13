@@ -1,20 +1,3 @@
-"""
-KrushiSarathi - MobileNetV2 Plant Disease Training
-Dataset layout:
-PlantVillage/
-    Tomato___Early_blight/
-        image1.jpg
-    Tomato___healthy/
-        image2.jpg
-    ...
-
-Creates:
-models/disease_model_pytorch.pth
-models/disease_model_meta.json
-reports/disease_classification_report.txt
-reports/disease_confusion_matrix.png
-"""
-
 import copy
 import json
 import random

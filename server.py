@@ -1,8 +1,4 @@
-"""
-KrushiSarathi Flask backend.
-Disease detection uses MobileNetV2 PyTorch checkpoint.
-Yield prediction continues to use the existing joblib models.
-"""
+
 
 import os
 import logging
